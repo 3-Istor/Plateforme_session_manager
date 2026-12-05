@@ -54,7 +54,7 @@ FRONTEND_URL=http://localhost:5173
 ALLOWED_HOSTS=localhost,127.0.0.1
 SESSION_TTL_MINUTES=480
 
-MANAGER_EMAIL=joebejjani022@gmail.com
+MANAGER_EMAIL=brianperret.pro@gmail.com
 TEAM_MEMBERS=manager@gmail.com,membre@gmail.com
 
 GOOGLE_CLIENT_ID=xxx.apps.googleusercontent.com
@@ -66,7 +66,7 @@ GOOGLE_AVAILABILITY_CALENDAR_IDS=
 
 Après sa connexion Google, chaque membre clique sur **Connecter mon agenda**. Un membre accorde uniquement le scope `calendar.freebusy`. Le manager accorde ce scope et `calendar.events`, utilisé exclusivement pour créer les sessions validées dans l'agenda configuré. Les refresh tokens sont chiffrés en base avec une clé dérivée de `APP_SECRET`.
 
-`GOOGLE_TARGET_CALENDAR_ID` utilise par défaut **Agenda 3-ISTOR** (`913d31d1666fcfd7a8ad0c6447679a0ceafdbff55a20adb5a2dea1f655f39c92@group.calendar.google.com`), même si la variable est absente ou vide dans un ancien déploiement Argo CD. Une valeur explicite non vide remplace ce défaut. L'application ne crée jamais d'agenda secondaire. Le compte défini par `MANAGER_EMAIL` doit avoir le droit de modifier les événements de la cible, directement ou via le groupe auquel l'agenda est partagé. Lors de la connexion, l'application vérifie que le rôle renvoyé par Google est bien `writer` ou `owner` sur cet agenda exact. Après toute modification de la cible ou des permissions, reconnectez l'agenda du manager.
+`GOOGLE_TARGET_CALENDAR_ID` utilise par défaut **Agenda 3-ISTOR** (`913d31d1666fcfd7a8ad0c6447679a0ceafdbff55a20adb5a2dea1f655f39c92@group.calendar.google.com`), même si la variable est absente ou vide dans un ancien déploiement Argo CD. Une valeur explicite non vide remplace ce défaut. L'application ne crée jamais d'agenda secondaire. Le manager en poste doit avoir le droit de modifier les événements de la cible, directement ou via le groupe auquel l'agenda est partagé. Lors de la connexion, l'application vérifie que le rôle renvoyé par Google est bien `writer` ou `owner` sur cet agenda exact. Après un transfert du rôle, le nouveau manager connecte son compte Google avec ces droits. Il doit aussi pouvoir lire les disponibilités des agendas collectifs.
 
 Le calcul des disponibilités appelle exclusivement l'endpoint Google FreeBusy : aucun titre, description, participant ou détail d'un événement personnel n'est demandé. La recherche normale renvoie seulement les créneaux entièrement libres. La recherche forcée est accessible à tous les membres connectés et indique les participants occupés sans révéler les détails de leurs événements. Ces identités sont masquées dans la vue des autres membres. Lors de l'acceptation, l'API revérifie le créneau ; si les conflits d'une demande forcée ont changé, elle demande une nouvelle confirmation. Elle crée ensuite un événement unique dans Agenda 3-ISTOR, ajoute les participants comme invités et utilise `sendUpdates=all`. L'identifiant stable empêche les doublons en cas de nouvelle tentative.
 
@@ -74,7 +74,7 @@ Pour qu'un ou plusieurs agendas collectifs bloquent aussi les créneaux de toute
 
 ## Sécurité et production
 
-- Le manager initial est défini par `MANAGER_EMAIL` (par défaut `joebejjani022@gmail.com`). Les autres membres demandent le rôle depuis **Mon profil** : seul un manager peut accepter ou refuser, et personne ne peut valider sa propre demande. Le serveur relit les droits à chaque requête.
+- `MANAGER_EMAIL` définit le manager initial, Brian par défaut. Les membres demandent le rôle depuis **Mon profil**. Le manager en poste peut refuser la demande ou transférer son rôle au demandeur. Le transfert est enregistré en base et le serveur relit les droits à chaque requête.
 - Le jeton d'identité Google est échangé une seule fois côté serveur. Il n'est jamais conservé dans `localStorage` ou `sessionStorage`.
 - La session utilise un jeton aléatoire dont seul le hash est stocké en base. En production, le cookie est `HttpOnly`, `Secure`, `SameSite=Lax` et préfixé `__Host-`.
 - Les mutations provenant d'une origine différente de `FRONTEND_URL` sont refusées en production.
@@ -110,13 +110,13 @@ GOOGLE_REDIRECT_URI=https://sessions.example.com/api/google/calendar/callback
 GOOGLE_TARGET_CALENDAR_ID=913d31d1666fcfd7a8ad0c6447679a0ceafdbff55a20adb5a2dea1f655f39c92@group.calendar.google.com
 GOOGLE_AVAILABILITY_CALENDAR_IDS=agenda-collectif@example.com
 
-MANAGER_EMAIL=joebejjani022@gmail.com
+MANAGER_EMAIL=brianperret.pro@gmail.com
 TEAM_MEMBERS=manager@gmail.com,membre@gmail.com
 ```
 
 ### Déploiement Helm et persistance
 
-Le chart active par défaut un volume persistant monté dans `/app/data`, conserve une seule réplique et utilise une stratégie `Recreate`. Cela protège la base SQLite contre la perte au redémarrage et évite que deux pods écrivent simultanément dans le même fichier. Le Secret nommé par `existingSecret` doit fournir au minimum `APP_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MANAGER_EMAIL` et `TEAM_MEMBERS`.
+Le chart active par défaut un volume persistant monté dans `/app/data`, conserve une seule réplique et utilise une stratégie `Recreate`. Cela protège la base SQLite contre la perte au redémarrage et évite que deux pods écrivent simultanément dans le même fichier. Le Secret nommé par `existingSecret` doit fournir au minimum `APP_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` et `TEAM_MEMBERS`. Le chart définit `MANAGER_EMAIL` dans `env`.
 
 Pour utiliser PostgreSQL, désactivez `persistence.enabled`, fournissez `DATABASE_URL` dans ce Secret, puis une stratégie multi-instance et un verrouillage transactionnel adaptés peuvent être mis en place. Ne désactivez pas la persistance en conservant la valeur SQLite embarquée : les sessions, connexions Calendar et nombres de retards seraient perdus au prochain déploiement.
 

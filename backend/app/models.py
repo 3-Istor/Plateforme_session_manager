@@ -60,6 +60,14 @@ class UserProfile(Base):
     reviewed_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
 
 
+class ManagerAssignment(Base):
+    __tablename__ = "manager_assignment"
+    __table_args__ = (CheckConstraint("id = 1"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(320))
+
+
 class SessionRequest(Base):
     __tablename__ = "session_requests"
 

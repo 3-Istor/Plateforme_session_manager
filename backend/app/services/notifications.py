@@ -4,13 +4,13 @@ from email.message import EmailMessage
 from ..config import Settings
 
 
-def send_manager_email(settings: Settings, subject: str, body: str) -> bool:
+def send_manager_email(settings: Settings, recipient: str, subject: str, body: str) -> bool:
     if not settings.smtp_host or not settings.smtp_from:
         return False
     message = EmailMessage()
     message["Subject"] = subject
     message["From"] = settings.smtp_from
-    message["To"] = str(settings.manager_email)
+    message["To"] = recipient
     message.set_content(body)
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
         if settings.smtp_use_tls:

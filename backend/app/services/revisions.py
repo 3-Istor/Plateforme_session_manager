@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from ..auth import active_manager_email, require_active_manager
 from ..models import (SessionRequest, SessionRevision, Participant, RequestStatus,
                       ForcedSession, ForcedBusyParticipant, Notification, DiscordDelivery)
 from .user_calendar import update_manager_event
@@ -44,7 +45,8 @@ def propose(db, settings, user, original_id, payload):
         original = db.get(SessionRequest, original_id)
         if original is None or original.revision:
             raise HTTPException(404, "Session introuvable")
-        if not user.is_manager and original.requester_email != str(user.email):
+        manager_email = active_manager_email(db, settings)
+        if str(user.email) not in {original.requester_email, manager_email}:
             raise HTTPException(403, "Seul l'auteur ou un manager peut modifier cette session")
         if original.start_at <= datetime.now(timezone.utc) or payload.start_at <= datetime.now(timezone.utc):
             raise HTTPException(422, "Seules les sessions à venir peuvent être modifiées")
@@ -69,7 +71,7 @@ def propose(db, settings, user, original_id, payload):
         db.add(proposal)
         db.flush()
         queue_discord(db, settings, proposal)
-        db.add(Notification(recipient_email=str(settings.manager_email), title="Modification de session à valider",
+        db.add(Notification(recipient_email=manager_email, title="Modification de session à valider",
                             message=f"{user.name} propose une modification de « {original.title} » (session #{original.id}).",
                             request_id=proposal.id))
         db.commit()
@@ -77,9 +79,10 @@ def propose(db, settings, user, original_id, payload):
         return proposal
 
 
-def decide(db, settings, request_id, payload):
+def decide(db, settings, request_id, payload, manager):
     from .. import main
     with main.scheduling_lock:
+        manager_email = require_active_manager(db, settings, manager)
         proposal = db.get(SessionRequest, request_id)
         db.refresh(proposal)
         if proposal.status != RequestStatus.pending:
@@ -104,10 +107,9 @@ def decide(db, settings, request_id, payload):
                 raise HTTPException(409, "Un agenda est désormais occupé sur ce créneau")
             event_id = original.calendar_event_id
             if settings.auth_mode == "google":
-                manager = str(settings.manager_email).lower()
-                if not main.has_required_connection(db, settings, manager, True):
+                if not main.has_required_connection(db, settings, manager_email, True):
                     raise HTTPException(503, "Le manager doit connecter son Google Calendar")
-                arguments = dict(manager_email=manager, title=proposal.title,
+                arguments = dict(manager_email=manager_email, title=proposal.title,
                     description=f"{proposal.session_type}\n\nOrdre du jour :\n{proposal.agenda}",
                     start_at=proposal.start_at, end_at=proposal.end_at,
                     attendees=[p.email for p in proposal.participants])

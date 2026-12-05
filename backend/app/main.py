@@ -15,10 +15,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .auth import (
+    active_manager_email,
     authenticate_google_credential,
     create_user_session,
     current_user,
@@ -26,6 +28,7 @@ from .auth import (
     display_name,
     manager_only,
     profile_user,
+    require_active_manager,
 )
 from .config import Settings, get_settings
 from .metrics import MetricsMiddleware
@@ -36,6 +39,7 @@ from .models import (
     ForcedBusyParticipant,
     ForcedSession,
     LatenessRecord,
+    ManagerAssignment,
     Notification,
     Participant,
     RequestStatus,
@@ -165,7 +169,6 @@ login_attempts_lock = Lock()
 # This deployment runs one application instance. Serializing availability checks
 # with writes closes the check/insert race within that instance.
 scheduling_lock = Lock()
-lateness_lock = Lock()
 
 
 def enforce_login_rate_limit(request: Request) -> None:
@@ -181,8 +184,7 @@ def enforce_login_rate_limit(request: Request) -> None:
 
 
 def allowed_members(settings: Settings) -> list[str]:
-    manager = str(settings.manager_email).lower()
-    return list(dict.fromkeys([manager, *settings.member_emails]))
+    return settings.member_emails
 
 
 def validate_participants(emails: list[str], settings: Settings) -> list[str]:
@@ -203,7 +205,7 @@ def google_busy_periods(
         return BusyPeriods(by_participant={email: [] for email in emails})
     required_emails = list(emails)
     if settings.availability_calendar_ids:
-        required_emails.append(str(settings.manager_email).lower())
+        required_emails.append(active_manager_email(db, settings))
     required_emails = list(dict.fromkeys(required_emails))
     missing = [
         email
@@ -350,7 +352,7 @@ def google_login(
         samesite="lax",
         path="/",
     )
-    return user
+    return profile_user(db, str(user.email), user.name, settings).model_copy(update={"avatar_url": user.avatar_url})
 
 
 @app.post("/api/auth/logout", status_code=204)
@@ -378,27 +380,31 @@ def me(user: User = Depends(current_user)):
 @app.patch("/api/profile", response_model=User)
 def update_profile(payload: ProfileUpdate, db: Session = Depends(get_db),
                    user: User = Depends(current_user), settings: Settings = Depends(get_settings)):
-    profile = db.get(UserProfile, str(user.email))
-    if profile is None:
-        profile = UserProfile(email=str(user.email), manager_status="member")
-        db.add(profile)
-    profile.first_name = payload.first_name
-    profile.last_name = payload.last_name
-    if payload.request_manager and not user.is_manager and profile.manager_status != "pending":
-        profile.manager_status = "pending"
-        db.add(Notification(recipient_email=str(settings.manager_email).lower(),
-                            title="Demande de rôle manager",
-                            message=f"{payload.first_name} {payload.last_name} demande le rôle manager."))
-    db.commit()
+    email = str(user.email)
+    with scheduling_lock:
+        profile = db.get(UserProfile, email)
+        if profile is None:
+            profile = UserProfile(email=email, manager_status="member")
+            db.add(profile)
+        profile.first_name = payload.first_name
+        profile.last_name = payload.last_name
+        manager_email = active_manager_email(db, settings)
+        if payload.request_manager and email != manager_email and profile.manager_status != "pending":
+            profile.manager_status = "pending"
+            db.add(Notification(recipient_email=manager_email,
+                                title="Demande de rôle manager",
+                                message=f"{payload.first_name} {payload.last_name} demande le rôle manager."))
+        db.commit()
     return profile_user(db, str(user.email), user.name, settings)
 
 
 @app.get("/api/profile/role-requests", response_model=list[User])
-def role_requests(db: Session = Depends(get_db), _: User = Depends(manager_only),
+def role_requests(db: Session = Depends(get_db), manager: User = Depends(manager_only),
                   settings: Settings = Depends(get_settings)):
     return [profile_user(db, p.email, display_name(p.email), settings)
             for p in db.scalars(select(UserProfile).where(
                 UserProfile.manager_status == "pending",
+                UserProfile.email != str(manager.email),
                 UserProfile.email.in_(allowed_members(settings)))).all()]
 
 
@@ -409,15 +415,30 @@ def decide_role(email: str, payload: RoleDecision, db: Session = Depends(get_db)
     if email == str(manager.email):
         raise HTTPException(status_code=403, detail="Vous ne pouvez pas valider votre propre rôle")
     with scheduling_lock:
+        assignment = db.get(ManagerAssignment, 1, with_for_update=True)
+        manager_email = require_active_manager(db, settings, manager)
         profile = db.get(UserProfile, email)
         if profile is None or email not in allowed_members(settings):
             raise HTTPException(status_code=404, detail="Membre introuvable")
         if profile.manager_status != "pending":
             raise HTTPException(status_code=409, detail="Cette demande a déjà été traitée")
+        if payload.approve:
+            if assignment is None:
+                db.add(ManagerAssignment(id=1, email=email))
+                try:
+                    db.flush()
+                except IntegrityError as exc:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail="Le rôle manager vient d'être transféré") from exc
+            else:
+                assignment.email = email
+            previous = db.get(UserProfile, manager_email)
+            if previous is not None:
+                previous.manager_status = "member"
         profile.manager_status = "approved" if payload.approve else "declined"
-        profile.reviewed_by = str(manager.email)
+        profile.reviewed_by = manager_email
         db.add(Notification(recipient_email=email, title="Décision sur votre rôle",
-                            message="Votre rôle manager a été validé." if payload.approve else "Votre demande de rôle manager a été refusée."))
+                            message="Vous êtes désormais le manager de l’équipe." if payload.approve else "Votre demande de rôle manager a été refusée."))
         db.commit()
     return profile_user(db, email, display_name(email), settings)
 
@@ -428,9 +449,10 @@ def calendar_status(
     user: User = Depends(current_user),
     settings: Settings = Depends(get_settings),
 ):
+    email = str(user.email)
     return CalendarStatus(
-        connected=has_required_connection(db, settings, str(user.email), False),
-        can_create_events=has_required_connection(db, settings, str(settings.manager_email), True) if user.is_manager else False,
+        connected=has_required_connection(db, settings, email, False),
+        can_create_events=email == active_manager_email(db, settings) and has_required_connection(db, settings, email, True),
         connected_emails=[email for email in connected_emails(db) if email in allowed_members(settings)],
     )
 
@@ -443,9 +465,10 @@ def connect_calendar(
     manage_calendars: bool = False,
 ):
     try:
-        url = authorization_url(settings, str(user.email), str(user.email) == str(settings.manager_email).lower(),
-                                manage_calendars=manage_calendars or has_selection_permissions(db, str(user.email))
-                                or bool(selected_calendars(db, str(user.email))))
+        email = str(user.email)
+        url = authorization_url(settings, email, email == active_manager_email(db, settings),
+                                manage_calendars=manage_calendars or has_selection_permissions(db, email)
+                                or bool(selected_calendars(db, email)))
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return AuthorizationUrl(authorization_url=url)
@@ -505,9 +528,10 @@ def calendar_callback(
         email = str(state_data["email"]).lower()
         if email not in allowed_members(settings):
             raise ValueError("Cette adresse ne fait pas partie de l'équipe")
-        if bool(state_data["manager"]) != (email == str(settings.manager_email).lower()):
-            raise ValueError("Le rôle de cette connexion a changé")
-        exchange_code(db, settings, code=code, state=state)
+        with scheduling_lock:
+            if bool(state_data["manager"]) != (email == active_manager_email(db, settings)):
+                raise ValueError("Le rôle de cette connexion a changé")
+            exchange_code(db, settings, code=code, state=state)
     except Exception as exc:
         logger.exception("Google Calendar OAuth callback failed")
         message = (
@@ -730,8 +754,9 @@ def create_request(
         db.flush()
         if settings.discord_webhook_url.get_secret_value():
             db.add(DiscordDelivery(request_id=item.id))
+        manager_email = active_manager_email(db, settings)
         notification = Notification(
-            recipient_email=str(settings.manager_email).lower(),
+            recipient_email=manager_email,
             title="Nouvelle demande de session",
             message=f"{user.name} demande « {item.title} ». Une validation est nécessaire.",
             request_id=item.id,
@@ -742,6 +767,7 @@ def create_request(
     background_tasks.add_task(
         send_manager_email,
         settings,
+        manager_email,
         f"[3istor] Nouvelle demande — {item.title}",
         f"{user.name} a demandé une session du {email_start:%d/%m/%Y %H:%M} au {email_end:%H:%M}.\n\n{item.agenda}",
     )
@@ -778,11 +804,11 @@ def delete_request(
         item = db.get(SessionRequest, request_id)
         if item is None:
             raise HTTPException(404, "Session introuvable")
-        if not user.is_manager and item.requester_email != str(user.email):
+        manager_email = active_manager_email(db, settings)
+        if str(user.email) not in {item.requester_email, manager_email}:
             raise HTTPException(403, "Seul l'auteur ou un manager peut supprimer cette session")
         # A revision is only a proposal/history row, not a separate Google event.
         if item.calendar_event_id and not item.revision and settings.auth_mode == "google":
-            manager_email = str(settings.manager_email).lower()
             if not has_required_connection(db, settings, manager_email, True):
                 raise HTTPException(503, "Le manager doit reconnecter son agenda pour supprimer cette session")
             try:
@@ -793,7 +819,7 @@ def delete_request(
         linked = [] if item.revision else list(db.scalars(select(SessionRequest).join(
             SessionRevision, SessionRevision.request_id == SessionRequest.id
         ).where(SessionRevision.original_id == item.id)).unique())
-        recipients = {item.requester_email, str(settings.manager_email), *(p.email for p in item.participants)}
+        recipients = {item.requester_email, manager_email, *(p.email for p in item.participants)}
         for row in [*linked, item]:
             delivery = db.get(DiscordDelivery, row.id)
             if delivery:
@@ -816,14 +842,15 @@ def decide_request(
     request_id: int,
     payload: DecisionIn,
     db: Session = Depends(get_db),
-    _: User = Depends(manager_only),
+    manager: User = Depends(manager_only),
     settings: Settings = Depends(get_settings),
 ):
     from .services.revisions import decide
     revision_item = db.get(SessionRequest, request_id)
     if revision_item and revision_item.revision:
-        return decide(db, settings, request_id, payload)
+        return decide(db, settings, request_id, payload, manager)
     with scheduling_lock:
+        manager_email = require_active_manager(db, settings, manager)
         item = db.get(SessionRequest, request_id)
         if not item:
             raise HTTPException(status_code=404, detail="Demande introuvable")
@@ -835,7 +862,6 @@ def decide_request(
         ).where(SessionRevision.original_id == item.id, SessionRequest.status == RequestStatus.pending)):
             raise HTTPException(409, "Traitez d'abord la modification en attente de cette session")
         if payload.status == RequestStatus.approved:
-            manager_email = str(settings.manager_email).lower()
             if settings.auth_mode == "google" and not has_required_connection(db, settings, manager_email, True):
                 raise HTTPException(
                     status_code=503,
@@ -954,13 +980,14 @@ def update_lateness(
     email: str,
     payload: LatenessUpdate,
     db: Session = Depends(get_db),
-    _: User = Depends(manager_only),
+    manager: User = Depends(manager_only),
     settings: Settings = Depends(get_settings),
 ):
     normalized = email.strip().lower()
     if normalized not in allowed_members(settings):
         raise HTTPException(status_code=404, detail="Membre introuvable")
-    with lateness_lock:
+    with scheduling_lock:
+        require_active_manager(db, settings, manager)
         record = db.get(LatenessRecord, normalized)
         if record is None:
             record = LatenessRecord(email=normalized, points=payload.points)

@@ -6,12 +6,12 @@ from typing import Annotated
 from fastapi import Depends, Header, HTTPException, Request, status
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .config import Settings, get_settings
 from .database import get_db
-from .models import UserSession, UserProfile
+from .models import ManagerAssignment, UserProfile, UserSession
 from .schemas import User
 
 
@@ -20,21 +20,28 @@ def display_name(email: str) -> str:
     return local.title()
 
 
-def profile_user(db: Session, email: str, name: str, settings: Settings) -> User:
+def active_manager_email(db: Session | None, settings: Settings) -> str:
+    assigned = db.scalar(select(ManagerAssignment.email).where(ManagerAssignment.id == 1)) if db is not None else None
+    return assigned if assigned in settings.member_emails else str(settings.manager_email).lower()
+
+
+def profile_user(db: Session | None, email: str, name: str, settings: Settings) -> User:
     profile = db.get(UserProfile, email) if db is not None else None
-    bootstrap = email == str(settings.manager_email).lower()
+    is_manager = email == active_manager_email(db, settings)
+    manager_status = "approved" if is_manager else "member"
+    if not is_manager and profile and profile.manager_status in {"pending", "declined"}:
+        manager_status = profile.manager_status
     return User(
         email=email,
         name=f"{profile.first_name} {profile.last_name}".strip() if profile else name,
         first_name=profile.first_name if profile else "",
         last_name=profile.last_name if profile else "",
-        is_manager=bootstrap or bool(profile and profile.manager_status == "approved"),
-        manager_status="approved" if bootstrap else profile.manager_status if profile else "member",
+        is_manager=is_manager,
+        manager_status=manager_status,
     )
 
 
 def authenticate_google_credential(credential: str, settings: Settings) -> User:
-    manager_email = str(settings.manager_email).lower()
     try:
         payload = id_token.verify_oauth2_token(
             credential,
@@ -51,7 +58,6 @@ def authenticate_google_credential(credential: str, settings: Settings) -> User:
         email=email,
         name=str(payload.get("name") or display_name(email)),
         avatar_url=payload.get("picture"),
-        is_manager=email == manager_email,
     )
 
 
@@ -91,8 +97,6 @@ def current_user(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> User:
-    manager_email = str(settings.manager_email).lower()
-
     if settings.auth_mode == "demo":
         if settings.app_env == "production":
             raise HTTPException(status_code=500, detail="Le mode démo est interdit en production")
@@ -122,3 +126,10 @@ def manager_only(user: User = Depends(current_user)) -> User:
     if not user.is_manager:
         raise HTTPException(status_code=403, detail="Action réservée au manager")
     return user
+
+
+def require_active_manager(db: Session, settings: Settings, user: User) -> str:
+    email = active_manager_email(db, settings)
+    if email != str(user.email):
+        raise HTTPException(status_code=403, detail="Action réservée au manager")
+    return email

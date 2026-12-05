@@ -22,8 +22,16 @@ export default function ProfilePage({ user, onSaved, onCalendars }: { user: User
     catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
   async function decide(email: string, approve: boolean) {
-    setBusy(true); setError("");
-    try { await api.decideRole(email, approve); setRequests(await api.roleRequests()); }
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await api.decideRole(email, approve);
+      if (approve) {
+        await onSaved();
+        setMessage("Le rôle manager a été transféré.");
+      } else {
+        setRequests(await api.roleRequests());
+      }
+    }
     catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
   return <section>
@@ -40,6 +48,6 @@ export default function ProfilePage({ user, onSaved, onCalendars }: { user: User
       <button className="btn btn-primary" disabled={busy || !first.trim() || !last.trim()}>Enregistrer</button>
     </form>
     <div className="panel profile-calendars"><h2>Mes agendas Google</h2><p>Ajoutez ou retirez les agendas utilisés pour vérifier vos disponibilités, par exemple votre agenda « Entretien ».</p><button className="btn btn-primary" onClick={onCalendars}>Gérer mes agendas</button></div>
-    {user.is_manager && <div className="panel"><h2>Demandes de rôle manager</h2>{requests.length === 0 && <p>Aucune demande en attente.</p>}{requests.map(person => <div key={person.email}><p><strong>{person.name}</strong> · {person.email}</p><button className="btn btn-primary" disabled={busy} onClick={() => void decide(person.email, true)}>Valider</button><button className="btn btn-ghost" disabled={busy} onClick={() => void decide(person.email, false)}>Refuser</button></div>)}</div>}
+    {user.is_manager && <div className="panel"><h2>Demandes de rôle manager</h2>{requests.length === 0 ? <p>Aucune demande en attente.</p> : <p>En validant une demande, vous cédez vos droits à ce membre.</p>}{requests.map(person => <div key={person.email}><p><strong>{person.name}</strong> · {person.email}</p><button className="btn btn-primary" disabled={busy} onClick={() => void decide(person.email, true)}>Transférer le rôle</button><button className="btn btn-ghost" disabled={busy} onClick={() => void decide(person.email, false)}>Refuser</button></div>)}</div>}
   </section>;
 }

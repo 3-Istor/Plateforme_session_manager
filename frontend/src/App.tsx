@@ -324,11 +324,20 @@ export default function App() {
       refreshing = true;
       const requestId = ++liveRefreshRef.current;
       try {
+        const currentUser = await api.me();
+        if (!active || explicitLoadRef.current || requestId !== liveRefreshRef.current) return;
+        if (currentUser.is_manager !== user.is_manager) {
+          setDecision(null);
+          setReviewId(null);
+          await loadData();
+          return;
+        }
         const [alerts, items] = await Promise.all([
           api.notifications(),
-          api.requests(user.is_manager ? "all" : "mine"),
+          api.requests(currentUser.is_manager ? "all" : "mine"),
         ]);
         if (active && !explicitLoadRef.current && requestId === liveRefreshRef.current) {
+          setUser(previous => previous?.manager_status === currentUser.manager_status ? previous : currentUser);
           setNotifications((current) => alerts.map((alert) => {
             const local = current.find((item) => item.id === alert.id);
             return local?.read_at && !alert.read_at ? { ...alert, read_at: local.read_at } : alert;
@@ -350,7 +359,7 @@ export default function App() {
       window.removeEventListener("focus", onVisibilityOrFocus);
       document.removeEventListener("visibilitychange", onVisibilityOrFocus);
     };
-  }, [user?.email, user?.is_manager]);
+  }, [loadData, user?.email, user?.is_manager]);
 
   const navigate = (next: View) => { setEditing(null); setReviewId(null); setView(next); setMobileMenu(false); setNotificationsOpen(false); };
   const openCalendar = (item: SessionRequest) => { navigate("requests"); setReviewId(item.id); };

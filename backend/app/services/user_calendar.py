@@ -20,6 +20,7 @@ from googleapiclient.errors import HttpError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from ..auth import active_manager_email
 from ..config import Settings
 from ..models import CalendarConnection, ManagedCalendar, SelectedCalendar
 from .availability import BusyPeriods
@@ -397,7 +398,7 @@ def freebusy_for_members(
 
     availability_calendar_ids = settings.availability_calendar_ids
     if availability_calendar_ids:
-        manager_email = str(settings.manager_email).lower()
+        manager_email = active_manager_email(db, settings)
         credentials = _credentials(db, settings, manager_email, FREEBUSY_SCOPE)
         service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
         response = service.freebusy().query(
@@ -423,6 +424,10 @@ def freebusy_for_members(
     return periods
 
 
+def _event_attendees(emails: list[str]) -> list[dict[str, str]]:
+    return [{"email": email} for email in dict.fromkeys(email.strip().lower() for email in emails)]
+
+
 def update_manager_event(
     db: Session, settings: Settings, *, event_id: str, manager_email: str,
     title: str, description: str, start_at: datetime, end_at: datetime, attendees: list[str],
@@ -433,7 +438,7 @@ def update_manager_event(
         calendarId=settings.google_target_calendar_id, eventId=event_id, sendUpdates="all",
         body={"summary": title, "description": description,
               "start": {"dateTime": start_at.isoformat()}, "end": {"dateTime": end_at.isoformat()},
-              "attendees": [{"email": email} for email in dict.fromkeys(attendees) if email != manager_email],
+              "attendees": _event_attendees(attendees),
               "guestsCanInviteOthers": False, "guestsCanModify": False},
     ).execute()
     return event["id"]
@@ -472,9 +477,7 @@ def create_manager_event(
     if not calendar_id:
         raise ValueError("GOOGLE_TARGET_CALENDAR_ID est obligatoire")
     event_id = hashlib.sha256(f"{settings.app_secret}:{request_key}".encode()).hexdigest()[:32]
-    unique_attendees = list(
-        dict.fromkeys(email.strip().lower() for email in attendees if email.strip().lower() != manager_email.lower())
-    )
+    guests = _event_attendees(attendees)
     try:
         event = service.events().insert(
             calendarId=calendar_id,
@@ -485,7 +488,7 @@ def create_manager_event(
                 "description": description,
                 "start": {"dateTime": start_at.isoformat()},
                 "end": {"dateTime": end_at.isoformat()},
-                "attendees": [{"email": email} for email in unique_attendees],
+                "attendees": guests,
                 "guestsCanInviteOthers": False,
                 "guestsCanModify": False,
             },
@@ -494,4 +497,12 @@ def create_manager_event(
         if exc.resp.status != 409:
             raise
         event = service.events().get(calendarId=calendar_id, eventId=event_id).execute()
+        existing_guests = event.get("attendees", [])
+        existing_emails = {guest.get("email", "").lower() for guest in existing_guests}
+        missing_guests = [guest for guest in guests if guest["email"] not in existing_emails]
+        if missing_guests:
+            service.events().patch(
+                calendarId=calendar_id, eventId=event_id, sendUpdates="all",
+                body={"attendees": [*existing_guests, *missing_guests]},
+            ).execute()
     return event["id"]

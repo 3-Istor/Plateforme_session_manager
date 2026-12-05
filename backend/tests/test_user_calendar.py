@@ -1,9 +1,12 @@
 from datetime import datetime, timezone
 import base64
 import hashlib
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from backend.app.config import Settings
 from backend.app.services import user_calendar
@@ -296,13 +299,49 @@ def test_event_is_inserted_into_the_exact_configured_calendar(monkeypatch):
         description="Description",
         start_at=datetime(2099, 5, 12, 10, tzinfo=timezone.utc),
         end_at=datetime(2099, 5, 12, 11, tzinfo=timezone.utc),
-        attendees=["manager@gmail.com", "member@gmail.com"],
+        attendees=["manager@gmail.com", "member@gmail.com", " Manager@Gmail.com "],
         request_key="request-42",
     )
 
     assert event_id == "created-event"
     assert calls[0]["calendarId"] == "team-calendar@group.calendar.google.com"
     assert calls[0]["sendUpdates"] == "all"
+    assert calls[0]["body"]["attendees"] == [{"email": "manager@gmail.com"}, {"email": "member@gmail.com"}]
+
+
+def test_retry_repairs_missing_guest_and_preserves_existing_response(monkeypatch):
+    calls = []
+    existing_guest = {"email": "member@gmail.com", "responseStatus": "accepted"}
+
+    class Service:
+        def events(self):
+            return self
+
+        def insert(self, **kwargs):
+            raise HttpError(Response({"status": "409"}), b"{}")
+
+        def get(self, **kwargs):
+            return SimpleNamespace(execute=lambda: {
+                "id": kwargs["eventId"], "attendees": [existing_guest],
+            })
+
+        def patch(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(execute=lambda: {})
+
+    monkeypatch.setattr(user_calendar, "_credentials", lambda *args: object())
+    monkeypatch.setattr(user_calendar, "build", lambda *args, **kwargs: Service())
+    config = settings()
+    event_id = create_manager_event(
+        None, config, manager_email="manager@gmail.com", title="Session", description="Agenda",
+        start_at=datetime(2099, 5, 12, 10, tzinfo=timezone.utc),
+        end_at=datetime(2099, 5, 12, 11, tzinfo=timezone.utc),
+        attendees=["member@gmail.com", "manager@gmail.com"], request_key="request-42",
+    )
+    assert calls == [{
+        "calendarId": config.google_target_calendar_id, "eventId": event_id, "sendUpdates": "all",
+        "body": {"attendees": [existing_guest, {"email": "manager@gmail.com"}]},
+    }]
 
 
 def test_manager_connection_verifies_write_access_to_exact_calendar(monkeypatch):

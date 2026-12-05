@@ -65,9 +65,11 @@ env:
     value: "sessions.3istor.com,127.0.0.1"
   - name: SESSION_TTL_MINUTES
     value: "480"
+  - name: MANAGER_EMAIL
+    value: "brianperret.pro@gmail.com"
 
 # The name of the Kubernetes Secret (managed by your VaultSecretsOperator)
 # containing APP_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-# MANAGER_EMAIL and TEAM_MEMBERS. Add DATABASE_URL there only when disabling
+# TEAM_MEMBERS. Add DATABASE_URL there only when disabling
 # persistence above in favor of an external PostgreSQL database.
 existingSecret: "3istor-sessions-secrets"

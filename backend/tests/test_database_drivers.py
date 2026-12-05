@@ -74,6 +74,15 @@ with TestClient(app) as client:
     assert any(row["id"] == item["id"] and row["status"] == "approved" for row in rows)
     response = client.delete(f"/api/requests/{item['id']}", headers=headers)
     assert response.status_code == 204, response.text
+    member_headers = {"X-Demo-User": "member@example.com"}
+    response = client.patch("/api/profile", headers=member_headers, json={
+        "first_name": "Membre", "last_name": "Test", "request_manager": True,
+    })
+    assert response.status_code == 200 and response.json()["manager_status"] == "pending", response.text
+    response = client.patch("/api/profile/role-requests/member@example.com", headers=headers, json={"approve": True})
+    assert response.status_code == 200 and response.json()["is_manager"], response.text
+    assert client.get("/api/requests?scope=all", headers=headers).status_code == 403
+    assert client.get("/api/requests?scope=all", headers=member_headers).status_code == 200
 print("PostgreSQL application startup, schema, booking, approval and deletion passed")
 '''
     result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2],

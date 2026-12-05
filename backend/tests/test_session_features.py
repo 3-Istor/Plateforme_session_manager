@@ -15,9 +15,11 @@ from backend.app.database import Base
 from backend.app.models import (
     CalendarConnection,
     ManagedCalendar,
+    Notification,
     Participant,
     RequestStatus,
     SessionRequest,
+    UserProfile,
 )
 from backend.app.schemas import (
     AvailabilityQuery,
@@ -193,6 +195,10 @@ def test_project_title_exact_database_limit():
 
 def test_profile_role_requires_manager_approval(backend_context):
     db, settings = backend_context
+    db.add(UserProfile(email=SECOND_MEMBER, manager_status="approved", first_name="Autre", last_name="Membre"))
+    db.commit()
+    assert profile_user(db, MANAGER, "Manager", settings).is_manager
+    assert not profile_user(db, SECOND_MEMBER, "Autre", settings).is_manager
     saved = main.update_profile(ProfileUpdate(first_name=" Alice ", last_name=" Martin ", request_manager=True), db, user(MEMBER), settings)
     assert saved.name == "Alice Martin"
     assert saved.first_name == "Alice"
@@ -209,7 +215,19 @@ def test_profile_role_requires_manager_approval(backend_context):
     db.expire_all()
     assert profile_user(db, MEMBER, "Old name", settings).name == "Alice Martin"
     assert manager_only(profile_user(db, MEMBER, "Old name", settings)).is_manager
+    previous_manager = profile_user(db, MANAGER, "Manager", settings)
+    assert not previous_manager.is_manager
+    assert previous_manager.manager_status == "member"
     assert next(p for p in main.lateness_ranking(db, settings) if str(p.email) == MEMBER).name == "Alice Martin"
+
+    saved = main.update_profile(ProfileUpdate(first_name="Autre", last_name="Membre", request_manager=True), db, user(SECOND_MEMBER), settings)
+    assert saved.manager_status == "pending"
+    assert db.query(Notification).filter_by(recipient_email=MEMBER, title="Demande de rôle manager").count() == 1
+    with pytest.raises(HTTPException) as error:
+        main.decide_role(SECOND_MEMBER, RoleDecision(approve=True), db, user(MANAGER), settings)
+    assert error.value.status_code == 403
+    main.decide_role(SECOND_MEMBER, RoleDecision(approve=True), db, approved, settings)
+    assert [email for email in settings.member_emails if profile_user(db, email, "Membre", settings).is_manager] == [SECOND_MEMBER]
 
 
 def test_role_refusal_and_self_approval(backend_context):

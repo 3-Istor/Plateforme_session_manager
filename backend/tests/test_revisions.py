@@ -157,10 +157,11 @@ def test_calendar_patch_uses_same_target_id_and_notifies_attendees(monkeypatch):
     config = settings()
     data = payload()
     user_calendar.update_manager_event(None, config, event_id="existing-event", manager_email=MANAGER,
-        title=data.title, description=data.agenda, start_at=data.start_at, end_at=data.end_at, attendees=[MEMBER])
+        title=data.title, description=data.agenda, start_at=data.start_at, end_at=data.end_at, attendees=[MEMBER, MANAGER])
     assert calls[0]["calendarId"] == config.google_target_calendar_id
     assert calls[0]["eventId"] == "existing-event"
     assert calls[0]["sendUpdates"] == "all"
+    assert calls[0]["body"]["attendees"] == [{"email": MEMBER}, {"email": MANAGER}]
 
 
 def test_member_can_force_modification_but_original_waits_for_manager(backend_context):
