@@ -6,6 +6,6 @@ email-validator==2.4.0
 google-auth==2.63.5
 google-auth-oauthlib==1.6.0
 google-api-python-client==2.202.0
-cryptography==50.0.2
+cryptography==51.0.1
 psycopg2-binary==2.9.13
 psycopg[binary]==3.3.9
